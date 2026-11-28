@@ -1,0 +1,73 @@
+name: Patch game
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack project
+        run: if [ -f project.zip ]; then unzip -o project.zip; fi
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Download game APK from the game-input release
+        run: |
+          gh release download game-input --repo "$REPO" --pattern '*.apk' --output game.apk --clobber
+          ls -la game.apk
+
+      - name: Get apktool
+        run: curl -fsSL -o apktool.jar https://github.com/iBotPeaches/Apktool/releases/download/v2.10.0/apktool_2.10.0.jar
+
+      - name: Decode APK
+        run: java -jar apktool.jar d -f game.apk -o game
+
+      - name: Build in-game scanner
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          mkdir -p libs/arm64-v8a libs/armeabi-v7a
+          FLAGS="-O2 -std=c++17 -shared -fPIC -DVF_INJECT -static-libstdc++"
+          "$TC/aarch64-linux-android24-clang++" $FLAGS native/vf.cpp -o libs/arm64-v8a/libvfinject.so
+          "$TC/armv7a-linux-androideabi24-clang++" $FLAGS native/vf.cpp -o libs/armeabi-v7a/libvfinject.so
+
+      - name: Inject
+        run: python3 tools/patch.py game libs
+
+      - name: Rebuild APK
+        run: java -jar apktool.jar b game -o unsigned.apk
+
+      - name: Signing key (kept in the game-input release so updates keep the same signature)
+        run: |
+          if ! gh release download game-input --repo "$REPO" --pattern 'vf-key.jks' --clobber; then
+            keytool -genkeypair -keystore vf-key.jks -storepass vfpatch -keypass vfpatch \
+              -alias vf -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Value Finder"
+            gh release upload game-input vf-key.jks --repo "$REPO"
+          fi
+
+      - name: Align and sign
+        run: |
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$BT/zipalign" -p -f 4 unsigned.apk aligned.apk
+          "$BT/apksigner" sign --ks vf-key.jks --ks-pass pass:vfpatch --key-pass pass:vfpatch \
+            --out PatchedGame.apk aligned.apk
+          "$BT/apksigner" verify PatchedGame.apk
+
+      - name: Publish patched game
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: patched-${{ github.run_number }}
+          name: Patched game ${{ github.run_number }}
+          files: PatchedGame.apk
